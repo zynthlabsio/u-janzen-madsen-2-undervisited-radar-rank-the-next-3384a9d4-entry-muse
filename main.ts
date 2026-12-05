@@ -1,0 +1,192 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+type Game = {
+  id: string;
+  visits: number;
+  favorites: number;
+  avg_session_min: number;
+  days_since_release: number;
+  daily_visits: number[];
+};
+
+type Model = {
+  intercept: number;
+  min_prob: number;
+  max_list: number;
+  weights: Record<string, number>;
+  mu: Record<string, number>;
+  sd: Record<string, number>;
+};
+
+const FEATURES: string[] = [
+  "logcover", "med_g", "s7", "log_g7", "fav", "sess", "log_age",
+  "log_spike", "cons", "nz", "log_level", "launch", "log_r3r7",
+  "log_r7r14", "log_visits", "s3", "jump", "medg_x_cover", "log_zeros",
+];
+
+function median(values: number[]): number {
+  const sorted = values.slice().sort((a, b) => a - b);
+  const n = sorted.length;
+  if (n === 0) return 0;
+  if (n % 2 === 1) return sorted[(n - 1) / 2];
+  return (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+}
+
+function mean(values: number[]): number {
+  if (values.length === 0) return 0;
+  let total = 0;
+  for (const v of values) total += v;
+  return total / values.length;
+}
+
+function featuresOf(game: Game): Record<string, number> {
+  const d = game.daily_visits;
+  const n = d.length;
+  const visits = game.visits;
+  const logD = d.map((x) => Math.log(x + 1));
+  const diffs: number[] = [];
+  for (let t = 0; t + 1 < n; t++) diffs.push(logD[t + 1] - logD[t]);
+
+  const tailDiffs = diffs.slice(-7);
+  const medG = median(tailDiffs);
+
+  const tailLog = logD.slice(-7);
+  const m = tailLog.length;
+  const xs: number[] = [];
+  for (let i = 0; i < m; i++) xs.push(i);
+  const meanX = mean(xs);
+  const meanL = mean(tailLog);
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < m; i++) {
+    num += (xs[i] - meanX) * (tailLog[i] - meanL);
+    den += (xs[i] - meanX) * (xs[i] - meanX);
+  }
+  const s7 = den === 0 ? 0 : num / den;
+  const lastX = m - 1;
+  const level7 = Math.exp(meanL + s7 * (lastX - meanX));
+
+  const r3 = mean(d.slice(-3));
+  const r7 = mean(d.slice(-7));
+  const r14 = mean(d);
+  const prev7 = n >= 14 ? mean(d.slice(n - 14, n - 7)) : r7;
+
+  let nz = 0;
+  for (const x of d) if (x > 0) nz++;
+  const zeros = n - nz;
+
+  const baseStart = Math.max(0, n - 8);
+  const base = d.slice(baseStart, n - 1);
+  const spikeBase = base.length > 0 ? median(base) : 0;
+  const spike = d[n - 1] / Math.max(1, spikeBase);
+  const logSpike = Math.min(Math.log(Math.max(1, spike)), 3);
+
+  let pos = 0;
+  for (const x of tailDiffs) if (x > 0.02) pos++;
+  const cons = tailDiffs.length > 0 ? pos / tailDiffs.length : 0;
+
+  const s3 = n >= 3 ? (logD[n - 1] - logD[n - 3]) / 2 : 0;
+  const jump = Math.log(Math.max(1, d[n - 1]) / Math.max(1, level7));
+  const logcover = Math.log(
+    Math.max(0.000001, (level7 * 30) / Math.max(1, 100000 - visits)),
+  );
+  const logG7 = Math.log(Math.max(0.05, r7 / Math.max(1, prev7)));
+  const logR3r7 = Math.log(Math.max(0.05, r3 / Math.max(1, r7)));
+  const logR7r14 = Math.log(Math.max(0.05, r7 / Math.max(1, r14)));
+  const fav = game.favorites / Math.max(1, visits);
+  const sess = Math.min(game.avg_session_min, 40) / 40;
+  const launch = nz <= 4 && game.days_since_release <= 6 ? 1 : 0;
+
+  return {
+    logcover: logcover,
+    med_g: medG,
+    s7: s7,
+    log_g7: logG7,
+    fav: fav,
+    sess: sess,
+    log_age: Math.log(Math.max(1, game.days_since_release)),
+    log_spike: logSpike,
+    cons: cons,
+    nz: nz,
+    log_level: Math.log(Math.max(1, level7)),
+    launch: launch,
+    log_r3r7: logR3r7,
+    log_r7r14: logR7r14,
+    log_visits: Math.log(Math.max(1, visits)),
+    s3: s3,
+    jump: jump,
+    medg_x_cover: medG * logcover,
+    log_zeros: Math.log(Math.max(1, zeros)),
+  };
+}
+
+function scoreGame(game: Game, model: Model): number {
+  const f = featuresOf(game);
+  let z = model.intercept;
+  for (const name of FEATURES) {
+    const w = model.weights[name];
+    const mu = model.mu[name];
+    const sd = model.sd[name];
+    z += w * ((f[name] - mu) / sd);
+  }
+  if (z > 60) z = 60;
+  if (z < -60) z = -60;
+  return 1 / (1 + Math.exp(-z));
+}
+
+function main(): void {
+  const here = path.dirname(process.argv[1]);
+  const modelPath = path.join(here, "weights.json");
+  const model: Model = JSON.parse(fs.readFileSync(modelPath, "utf8"));
+
+  let inputPath: string;
+  let outputPath: string;
+  if (process.argv[2]) {
+    inputPath = process.argv[2];
+    if (process.argv[3]) {
+      outputPath = process.argv[3];
+    } else {
+      const base = path.basename(inputPath).replace(/\.in$/, "");
+      outputPath = path.join("/output", base + ".out");
+    }
+  } else {
+    const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+    const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+    const names = fs.readdirSync(inputDir).filter((x) => x.endsWith(".in")).sort();
+    if (names.length === 0) {
+      process.stderr.write("no .in file found in " + inputDir + "\n");
+      process.exit(1);
+    }
+    const name = names[0];
+    inputPath = path.join(inputDir, name);
+    fs.mkdirSync(outputDir, { recursive: true });
+    outputPath = path.join(outputDir, name.replace(/\.in$/, "") + ".out");
+  }
+
+  const snapshot = JSON.parse(fs.readFileSync(inputPath, "utf8"));
+  const games: Game[] = snapshot.games || [];
+  const scored: { p: number; id: string }[] = [];
+  for (const game of games) {
+    if (typeof game.id !== "string") continue;
+    if (!(game.visits < 25000)) continue;
+    const d = Array.isArray(game.daily_visits) ? game.daily_visits : [];
+    if (d.length === 0) continue;
+    scored.push({ p: scoreGame(game, model), id: game.id });
+  }
+  scored.sort((a, b) => {
+    if (b.p !== a.p) return b.p - a.p;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  const ranked: string[] = [];
+  for (const s of scored) {
+    if (ranked.length >= model.max_list) break;
+    if (s.p < model.min_prob) break;
+    ranked.push(s.id);
+  }
+  const outDir = path.dirname(outputPath);
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(outputPath, JSON.stringify({ ranked: ranked }) + "\n", "utf8");
+}
+
+main();
