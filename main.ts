@@ -135,6 +135,46 @@ function scoreGame(game: Game, model: Model): number {
   return 1 / (1 + Math.exp(-z));
 }
 
+// Week-level platform drift, measured on established games (visits >= 25000),
+// whose growth the simulation ties to the week kind: viral weeks drift up,
+// normal weeks are flat, quiet weeks drift down, empty weeks weaker still.
+// driftMedEst: median per-game log growth, mean of last 3 daily counts over
+// mean of first 3. driftEst: same ratio on the cross-game mean daily visits.
+// Practice (12 weeks): empty weeks score driftMedEst -0.233..-0.281 and
+// driftEst -0.126..-0.165; the closest breakout week is -0.119 / -0.016, so
+// both signals must agree before the empty-week gate fires.
+function weekSignals(games: Game[]): { driftMedEst: number; driftEst: number } {
+  const est = games.filter(
+    (g) => g.visits >= 25000 && Array.isArray(g.daily_visits) && g.daily_visits.length > 0,
+  );
+  if (est.length === 0) return { driftMedEst: 0, driftEst: 0 };
+  const k = 3;
+  const perGame: number[] = [];
+  for (const g of est) {
+    const d = g.daily_visits;
+    const kk = Math.min(k, d.length);
+    const first = mean(d.slice(0, kk));
+    const last = mean(d.slice(d.length - kk));
+    perGame.push(Math.log(Math.max(1e-9, last) / Math.max(1e-9, first)));
+  }
+  const driftMedEst = median(perGame);
+  const kk = Math.min(k, ...est.map((g) => g.daily_visits.length));
+  let firstSum = 0;
+  let lastSum = 0;
+  for (let t = 0; t < kk; t++) {
+    let f = 0;
+    let l = 0;
+    for (const g of est) {
+      f += g.daily_visits[t];
+      l += g.daily_visits[g.daily_visits.length - kk + t];
+    }
+    firstSum += f / est.length;
+    lastSum += l / est.length;
+  }
+  const driftEst = Math.log(Math.max(1e-9, lastSum) / Math.max(1e-9, firstSum));
+  return { driftMedEst, driftEst };
+}
+
 function main(): void {
   const here = path.dirname(process.argv[1]);
   const modelPath = path.join(here, "weights.json");
@@ -178,9 +218,23 @@ function main(): void {
     if (b.p !== a.p) return b.p - a.p;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
+  // Adaptive list length: the score divides by max(picks, breakouts), so
+  // 10 picks on a quiet week (2-4 breakouts) dilutes even a perfect top
+  // pick below the bar, while a viral week (11-18 breakouts) needs all 10.
+  // driftMedEst >= 0.15 marks viral weeks in practice (+0.286..+0.297 vs
+  // +0.023 at most otherwise). Other breakout weeks take 5 picks: practice
+  // totals rise on every quiet/normal week (p02 0.22->0.34, p04 0.50->0.65,
+  // p06 0.40->0.50) and none falls.
+  const signals = weekSignals(games);
+  const emptyWeek = signals.driftMedEst < -0.176 && signals.driftEst < -0.071;
+  const maxPicks = emptyWeek
+    ? 0
+    : signals.driftMedEst >= 0.15
+      ? model.max_list
+      : 5;
   const ranked: string[] = [];
   for (const s of scored) {
-    if (ranked.length >= model.max_list) break;
+    if (ranked.length >= maxPicks) break;
     if (s.p < model.min_prob) break;
     ranked.push(s.id);
   }
